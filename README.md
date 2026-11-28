@@ -1,8 +1,11 @@
-# vLLM scheduler sweep
+# vLLM scheduling: inside one server, and across servers
 
-I wanted to see how vLLM's scheduler settings change latency and throughput when short chat requests and long-prompt requests arrive together. This repo serves a small model with vLLM, replays the same request traces at increasing arrival rates, and compares six scheduler configs.
+This repo has two parts:
 
-Everything runs on one laptop GPU, so the absolute numbers are small. The point is the shape of the curves and how they change between configs.
+1. **Scheduler sweep (done).** How vLLM's scheduler settings change latency and throughput when short chat requests and long-prompt requests arrive together. It serves one model, replays the same request traces at increasing arrival rates, and compares six scheduler configs.
+2. **KV-aware routing (in progress).** A Python router (`router.py`) in front of several vLLM workers that reimplements NVIDIA Dynamo's KV-aware routing cost and compares it with simpler policies. See [KV-aware routing](#kv-aware-routing-in-progress).
+
+Everything so far runs on one laptop GPU, so the absolute numbers are small. The point is the shape of the curves and how they change between configs.
 
 ## Setup
 
@@ -140,6 +143,88 @@ Results:
 
 In these runs, cache usage peaked at 16% and nothing was ever preempted. The bottleneck was `max-num-seqs`, not memory.
 
+## KV-aware routing (in progress)
+
+With several copies of a model, the router decides which copy (worker) gets each request. Sending a request to a worker that already holds its prompt prefix in KV cache skips most of the prefill. Sending it to the least busy worker cuts queueing. Dynamo's KV router weighs the two with one cost per worker, and `router.py` reimplements that cost in Python.
+
+**Status: the router works, and its cache model is accurate. These runs can't say whether KV routing improves latency, for two reasons: both workers share one GPU, and neither was ever busy.**
+
+### Policies
+
+| policy | picks the worker with |
+|---|---|
+| `round_robin` | next in turn |
+| `random` | uniform random |
+| `least_loaded` | fewest in-flight requests |
+| `prefix` | most cached prefix blocks, ties → fewest in-flight requests (ignores load) |
+| `kv` | lowest Dynamo cost: `prefill_load_scale × prefill + decode`, where prefill = active prefill blocks + this request's uncached blocks, and decode = active blocks + this request's blocks not already active |
+
+The router tracks cache state itself: it assumes a worker holds every prompt block it was sent (16-token blocks, as in vLLM). It doesn't see vLLM's own evictions. All runs used `--prefill-load-scale 1` and `--temperature 0`.
+
+### Setup
+
+| | |
+|---|---|
+| GPU | the same RTX 4060 Laptop (8 GB), **shared by both workers** |
+| Workers | 2 × vLLM 0.32.0, Qwen/Qwen2.5-0.5B-Instruct FP16, `--gpu-memory-utilization 0.38 --max-num-seqs 16 --enable-prefix-caching` |
+| KV cache per worker | 145k and 161k tokens |
+| Traces | 120 requests each at nominal rates 2, 4 and 8 req/s, 96 output tokens per request |
+
+Two trace families, both built so requests share prefixes:
+
+- **docs**: each request is one of 8 long documents (~2.5k tokens) plus a short question. Documents are picked uniformly at random, and requests arrive as a Poisson process.
+- **multiturn**: 24 conversations of 5 turns. Each turn resends the whole history. Between turns the user "thinks" for 2 s plus an exponential delay with a 4 s mean.
+
+Every policy replays the same trace through a fresh router. A unique run tag at the start of each prompt keeps runs from reusing each other's cache. Results are in `results/router-sweep/`, and `router_summary.py` prints the tables.
+
+### Results
+
+TTFT p95 (seconds), vLLM-measured prefix-cache hit rate, and requests routed to each worker:
+
+| trace | round_robin | least_loaded | prefix | kv |
+|---|---|---|---|---|
+| docs, rate 2 | 0.190 · 84.1% · [61, 60] | 0.194 · 84.1% · [63, 58] | 0.081 · 90.5% · [0, 121] | 0.173 · 86.8% · [57, 64] |
+| docs, rate 4 | 0.232 · 84.1% · [61, 60] | 0.233 · 84.1% · [60, 61] | 0.080 · 90.5% · [0, 121] | 0.232 · 84.1% · [55, 66] |
+| docs, rate 8 | 0.249 · 84.1% · [61, 60] | 0.251 · 84.1% · [60, 61] | 0.085 · 90.5% · [0, 121] | 0.217 · 87.7% · [61, 60] |
+| multiturn, rate 2 | 0.155 · 55.2% · [61, 60] | 0.150 · 51.3% · [66, 55] | 0.083 · 72.3% · [0, 121] | 0.122 · 64.3% · [58, 63] |
+| multiturn, rate 4 | 0.131 · 52.6% · [61, 60] | 0.144 · 53.0% · [63, 58] | 0.049 · 72.3% · [0, 121] | 0.143 · 63.6% · [58, 63] |
+| multiturn, rate 8 | 0.157 · 53.5% · [61, 60] | 0.149 · 55.7% · [60, 61] | 0.047 · 72.3% · [0, 121] | 0.134 · 61.2% · [56, 65] |
+
+`random` behaved like `round_robin`. The full tables (TTFT mean, E2E p95, goodput, router estimate) are in `results/router-sweep.log`. The 121 routed requests include the replay's warmup request.
+
+### What I found
+
+1. **The router's cache model is accurate.** In every run, the hit rate the router predicted was within 0.5 percentage points of the hit rate vLLM measured. The router never sees vLLM's cache directly, so this result matters for v2 too: it shows that tracking blocks on the router side is good enough when nothing gets evicted.
+
+2. **`kv` is the only policy that both balances load and raises the hit rate.** It split requests roughly evenly and still raised the hit rate over `round_robin`: by 8–11 pp on multiturn (conversations tend to stay on one worker) and by 0–4 pp on docs.
+
+3. **On docs, round-robin already gets 84%, so there's little left to gain.** All 8 documents together come to about 20k tokens. Each worker's cache holds 145k+, so after a short warmup both workers hold every document whichever way requests are routed. KV routing helps when it splits a working set that's too big for one worker's cache, and this trace doesn't have one.
+
+4. **`prefix` was fastest, but its result is an artifact.** It sent every request to the same worker. The first request went to worker 1. After that, worker 1 always had a few matching blocks from the run tag and chat template every prompt shares, so it won every comparison. It's really a 1-worker run, and it won because:
+   - two vLLM workers on one GPU compete for the same compute, so one worker running alone is faster ([single-GPU confound](#caveats-1));
+   - at these rates there's almost no queueing, so piling everything onto one worker costs nothing.
+
+   With real load, or a hot prefix on separate GPUs, this policy would queue badly.
+
+5. **`kv`'s latency changes are noise.** Against round-robin, TTFT p95 moved −21%, +9% and −15% on multiturn and −9%, 0% and −13% on docs. The direction isn't consistent, the differences are small compared with the single-GPU effect above, and each p95 rests on about 6 requests.
+
+6. **The system was never loaded.** Goodput was identical across all five policies on every trace. On docs it's about equal to the arrival rate. E2E p95 of ~1.5 s for 96 tokens is mostly decode time, with little queueing. On multiturn, goodput was 1.0, 1.4 and 1.7 req/s at nominal rates 2, 4 and 8: think time sets the real arrival rate (see caveats). Load balancing only matters once requests queue, so these runs can't show its benefit.
+
+### Caveats
+
+- **Both workers share one GPU.** Each takes 38% of memory, and they compete for the same compute. Adding a worker adds no capacity, so policies that balance load are penalized and multi-worker latency numbers aren't a fair test of routing. Hit rate, stickiness and router accuracy are still valid.
+- **No 1-worker baseline yet.** `prefix` stands in for one, by accident.
+- **multiturn's `--rate` is not the real rate.** Conversations start at `rate / turns`, but each later turn waits 2 s + think time. Raising `--rate` alone barely adds load. Adding conversations (`--n`) or lowering `--think-s` does.
+- **120 requests per run is a small sample.** At higher rates it's also short: rate 8 on docs is about 15 s of traffic.
+
+### Next steps
+
+1. **Separate GPUs.** Rent a machine with 2 or more GPUs and pin each worker to its own (`CUDA_VISIBLE_DEVICES`) with most of that GPU's memory. Then measure an `N=1` baseline next to `N=2`.
+2. **Find capacity, then test near it.** Sweep rate with `round_robin` until goodput falls below the arrival rate. Compare policies at about 50%, 80% and 100% of that capacity, with ~60 s of traffic per run (`N ≈ rate × 60`).
+3. **Make cache space scarce.** Raise `DOC_GROUPS` until all documents together are 2–4× one worker's KV cache, so routing decides which worker holds what.
+4. **Make prefill expensive.** Use a bigger model (~7B) or longer documents. Then a cache hit saves enough time to show up in TTFT.
+5. **Router work.** Add a load term to `prefix`, sweep `--prefill-load-scale`, write a v2 router that reads vLLM's KV events instead of guessing, and compare against Dynamo itself.
+
 ## Running it
 
 Requirements: Python with `vllm==0.32.0`, `aiohttp`, `transformers`, `psutil`, `pynvml` and `matplotlib` in `.venv/`.
@@ -176,6 +261,15 @@ python kv_calc.py --server-log results/sweep-mon/*/server.log
 python kv_calc.py --sweep results/sweep-mon
 ```
 
+Router comparison (two terminals):
+
+```bash
+./workers.sh            # terminal 1: 2 vLLM workers on ports 8001, 8002
+./router_sweep.sh       # terminal 2: every policy × trace; prints the summary at the end
+POLICIES="round_robin kv" RATES="2 4" ./router_sweep.sh   # a subset
+python router_summary.py --dir results/router-sweep       # re-print the tables
+```
+
 ## Files
 
 | file | what it does |
@@ -186,6 +280,11 @@ python kv_calc.py --sweep results/sweep-mon
 | `plot_sweep.py` | summary tables and sweep plots |
 | `plot_monitor.py` | per-run metric plots over time |
 | `kv_calc.py` | KV cache size calculator, checked against vLLM logs and live usage |
+| `router.py` | router in front of vLLM workers: baseline policies and Dynamo's KV cost |
+| `workers.sh` | starts N vLLM workers for the router |
+| `router_sweep.sh` | runs every routing policy × trace |
+| `router_summary.py` | one summary table per trace |
 | `traces/` | request traces |
 | `results/sweep-mon/` | raw per-request results and monitor CSVs |
+| `results/router-sweep/` | router runs: per-request results, routing decisions, router and vLLM counters |
 | `plots/` | generated figures |
