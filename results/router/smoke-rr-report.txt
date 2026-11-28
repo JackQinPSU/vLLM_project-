@@ -1,0 +1,27 @@
+
+ALL: offered=60 completed=60 failed=0
+  TTFT mean=0.10185276666666666 s
+  TPOT mean=0.013666416666666667 s/token
+  E2E p95=2.2152960499999996 s
+  send lateness p95=0.0021412999999999996 s
+  SLO attainment=100.0%
+  goodput=1.892 requests/s
+  completed throughput=1.892 requests/s
+
+short: offered=48 completed=48 failed=0
+  TTFT mean=0.06053272916666667 s
+  TPOT mean=0.013735270833333334 s/token
+  E2E p95=1.64785905 s
+  send lateness p95=0.0017483499999999996 s
+  SLO attainment=100.0%
+  goodput=1.513 requests/s
+  completed throughput=1.513 requests/s
+
+long: offered=12 completed=12 failed=0
+  TTFT mean=0.26713291666666666 s
+  TPOT mean=0.013391 s/token
+  E2E p95=2.41131675 s
+  send lateness p95=0.004483049999999997 s
+  SLO attainment=100.0%
+  goodput=0.378 requests/s
+  completed throughput=0.378 requests/s
