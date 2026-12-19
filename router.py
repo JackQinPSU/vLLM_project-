@@ -308,7 +308,9 @@ def main():
     async def on_startup(app):
         router.session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=600),
-            connector=aiohttp.TCPConnector(limit=0),
+            # vLLM closes idle connections after 5 s; drop ours first, or a request
+            # can land on one that is closing (502 Server disconnected).
+            connector=aiohttp.TCPConnector(limit=0, keepalive_timeout=2),
         )
 
     async def on_cleanup(app):
