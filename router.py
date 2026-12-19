@@ -10,7 +10,10 @@ Policies:
   random        uniform random worker
   least_loaded  fewest in-flight requests (load only, no cache awareness)
   prefix        most cached prefix blocks, ties -> fewest in-flight requests
-                (cache only, ignores load, so a hot prefix piles onto one worker)
+                (ignores load, so a hot prefix piles onto one worker). A best match
+                under --min-match-ratio of the prompt counts as a miss -> least_loaded.
+  threshold     prefix while load is even, least_loaded once it is not:
+                max - min > --balance-abs and max > --balance-rel * min (in-flight requests)
   kv            Dynamo's cost, from dynamo docs router/routing-concepts.md:
                   prefill = max(0, active_prefill_blocks + request_blocks - overlap_blocks)
                   decode  = active_decode_blocks + request blocks not already active
@@ -39,7 +42,7 @@ import aiohttp
 from aiohttp import web
 from transformers import AutoTokenizer
 
-POLICIES = ["round_robin", "random", "least_loaded", "prefix", "kv"]
+POLICIES = ["round_robin", "random", "least_loaded", "prefix", "threshold", "kv"]
 
 
 def block_hashes(token_ids, block_size):
@@ -101,6 +104,9 @@ class Router:
         self.block_size = args.block_size
         self.prefill_load_scale = args.prefill_load_scale
         self.temperature = args.temperature
+        self.min_match_ratio = args.min_match_ratio
+        self.balance_abs = args.balance_abs
+        self.balance_rel = args.balance_rel
         self.rng = random.Random(args.seed)
         self.next_rr = itertools.cycle(range(len(self.workers)))
         self.tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
@@ -142,6 +148,21 @@ class Router:
         weights = [math.exp(x - peak) for x in logits]
         return self.rng.choices(range(len(costs)), weights)[0]
 
+    def least_loaded(self):
+        return self.argmin([w.active_requests for w in self.workers])
+
+    def best_prefix(self, hashes, overlaps):
+        # Every prompt shares a few blocks (chat template, run tag). Without a
+        # minimum, those alone would pin all requests to one worker.
+        if max(overlaps) < self.min_match_ratio * len(hashes):
+            return self.least_loaded()
+        return self.argmin([(-o, w.active_requests) for o, w in zip(overlaps, self.workers)])
+
+    def imbalanced(self):
+        loads = [w.active_requests for w in self.workers]
+        low, high = min(loads), max(loads)
+        return high - low > self.balance_abs and high > self.balance_rel * low
+
     def choose(self, hashes):
         workers = self.workers
         overlaps = [w.overlap(hashes) for w in workers]
@@ -151,9 +172,12 @@ class Router:
         elif self.policy == "random":
             index = self.rng.randrange(len(workers))
         elif self.policy == "least_loaded":
-            index = self.argmin([w.active_requests for w in workers])
+            index = self.least_loaded()
         elif self.policy == "prefix":
-            index = self.argmin([(-o, w.active_requests) for o, w in zip(overlaps, workers)])
+            index = self.best_prefix(hashes, overlaps)
+        elif self.policy == "threshold":
+            index = (self.least_loaded() if self.imbalanced()
+                     else self.best_prefix(hashes, overlaps))
         else:
             costs = [self.kv_cost(w, hashes, o) for w, o in zip(workers, overlaps)]
             index = (self.softmax_sample(costs) if self.temperature > 0
@@ -265,6 +289,13 @@ def main():
                         help="kv: weight of prefill blocks vs decode blocks (Dynamo default 1)")
     parser.add_argument("--temperature", type=float, default=0.0,
                         help="kv: 0 = always lowest cost; >0 = softmax sampling")
+    parser.add_argument("--min-match-ratio", type=float, default=0.5,
+                        help="prefix/threshold: smallest cached share of the prompt that "
+                             "counts as a hit; 0 = any match")
+    parser.add_argument("--balance-abs", type=int, default=5,
+                        help="threshold: in-flight gap above which load may win")
+    parser.add_argument("--balance-rel", type=float, default=1.5,
+                        help="threshold: max/min in-flight ratio also needed for load to win")
     parser.add_argument("--cache-blocks", type=int, default=0,
                         help="per-worker LRU capacity in blocks; 0 = unlimited. Use vLLM's "
                              "'GPU KV cache size' tokens / block size")

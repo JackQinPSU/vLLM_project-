@@ -18,7 +18,7 @@ from pathlib import Path
 
 from lab2 import percentile, read_jsonl
 
-POLICY_ORDER = ["round_robin", "random", "least_loaded", "prefix", "kv"]
+POLICY_ORDER = ["round_robin", "random", "least_loaded", "prefix", "threshold", "kv"]
 
 
 def trace_key(path):
