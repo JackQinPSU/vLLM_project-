@@ -267,7 +267,7 @@ python kv_calc.py --sweep results/sweep-mon
 Router comparison (two terminals):
 
 ```bash
-./workers.sh            # terminal 1: 2 vLLM workers on ports 8001, 8002
+./workers.sh            # terminal 1: 2 vLLM workers on ports 8001, 8002, one GPU each if available
 ./router_sweep.sh       # terminal 2: every policy × trace; prints the summary at the end
 POLICIES="round_robin kv" RATES="2 4" ./router_sweep.sh   # a subset
 FAMILIES=docs ZIPF=1.5 ./router_sweep.sh                  # skewed document popularity
@@ -285,7 +285,7 @@ python router_summary.py --dir results/router-sweep-v2    # re-print the tables
 | `plot_monitor.py` | per-run metric plots over time |
 | `kv_calc.py` | KV cache size calculator, checked against vLLM logs and live usage |
 | `router.py` | router in front of vLLM workers: baseline policies and Dynamo's KV cost |
-| `workers.sh` | starts N vLLM workers for the router |
+| `workers.sh` | starts N vLLM workers for the router, each pinned to a GPU (`N`, `GPUS`, `MEM`, `MAX_SEQS`) |
 | `router_sweep.sh` | runs every routing policy × trace |
 | `router_summary.py` | one summary table per trace |
 | `traces/` | request traces |
