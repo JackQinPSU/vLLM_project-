@@ -160,9 +160,9 @@ With several copies of a model, the router decides which copy (worker) gets each
 | `threshold` | same as `prefix` while load is even; `least_loaded` once the in-flight gap exceeds `--balance-abs` (5) and the max/min ratio exceeds `--balance-rel` (1.5) |
 | `kv` | lowest Dynamo cost: `prefill_load_scale × prefill + decode`, where prefill = active prefill blocks + this request's uncached blocks, and decode = active blocks + this request's blocks not already active |
 
-The router tracks cache state itself: it assumes a worker holds every prompt block it was sent (16-token blocks, as in vLLM). It doesn't see vLLM's own evictions. All runs used `--prefill-load-scale 1` and `--temperature 0`.
+The router tracks cache state itself: it assumes a worker holds every prompt block it was sent (16-token blocks, as in vLLM). It doesn't see vLLM's own evictions; `router_sweep.sh` reads each worker's cache size from vLLM and caps the router's LRU to match (`CACHE_BLOCKS`). All runs used `--prefill-load-scale 1` and `--temperature 0`.
 
-The results below predate `threshold` and the minimum match in `prefix` (`--min-match-ratio 0` restores the old behavior). New sweeps write to `results/router-sweep-v2/`.
+The results below predate `threshold`, the cache cap and the minimum match in `prefix` (`--min-match-ratio 0` restores the old behavior). New sweeps write to `results/router-sweep-v2/`.
 
 ### Setup
 
@@ -230,7 +230,11 @@ TTFT p95 (seconds), vLLM-measured prefix-cache hit rate, and requests routed to 
 
 ## Running it
 
-Requirements: Python with `vllm==0.32.0`, `aiohttp`, `transformers`, `psutil`, `pynvml` and `matplotlib` in `.venv/`.
+Set up a fresh Linux GPU machine (creates `.venv/`, installs `requirements.txt`, downloads the model):
+
+```bash
+./setup.sh                                    # or MODEL=Qwen/Qwen2.5-7B-Instruct ./setup.sh
+```
 
 Generate a trace (the ones in `traces/` were made this way, seed 42):
 
@@ -278,6 +282,7 @@ python router_summary.py --dir results/router-sweep-v2    # re-print the tables
 
 | file | what it does |
 |---|---|
+| `setup.sh`, `requirements.txt` | environment setup with pinned versions |
 | `lab2.py` | trace generator, async replay client, quick report |
 | `monitor.py` | samples GPU, CPU and vLLM `/metrics` into a CSV |
 | `sweep.sh` | runs every config × rate combination |

@@ -25,6 +25,7 @@ ZIPF="${ZIPF:-0}"                     # docs: popularity skew, 0 = uniform
 WORKERS="${WORKERS:-http://localhost:8001 http://localhost:8002}"
 MODEL="${MODEL:-Qwen/Qwen2.5-0.5B-Instruct}"
 TOKENIZER="${TOKENIZER:-$MODEL}"
+CACHE_BLOCKS="${CACHE_BLOCKS:-auto}"  # router's per-worker cache size; auto = ask vLLM, 0 = unlimited
 PORT="${PORT:-8000}"
 OUT="${OUT:-results/router-sweep-v2}"
 TRACE_DIR="${TRACE_DIR:-traces}"
@@ -48,6 +49,23 @@ for url in sys.argv[1:]:
 print(json.dumps(out))
 EOF
 }
+
+if [[ $CACHE_BLOCKS == auto ]]; then
+  # Smallest worker's KV cache size in blocks.
+  CACHE_BLOCKS=$(python - $WORKERS <<'EOF'
+import re, sys, urllib.request
+sizes = []
+for url in sys.argv[1:]:
+    text = urllib.request.urlopen(url + "/metrics", timeout=2).read().decode()
+    found = re.search(r'^vllm:cache_config_info\{.*?\bnum_gpu_blocks="(\d+)"', text, re.M)
+    if not found:
+        sys.exit(f"{url} does not report num_gpu_blocks; set CACHE_BLOCKS")
+    sizes.append(int(found[1]))
+print(min(sizes))
+EOF
+)
+fi
+echo "== router cache size: $CACHE_BLOCKS blocks per worker"
 
 router=""
 trap 'kill $router 2>/dev/null || true' EXIT
@@ -73,7 +91,7 @@ for fam in $FAMILIES; do
       # Fresh router per run, so its cache guesses and counters start empty.
       rm -f "$out/$policy.route.jsonl"
       python router.py --workers $WORKERS --policy "$policy" --port "$PORT" \
-        --tokenizer "$TOKENIZER" --log "$out/$policy.route.jsonl" > "$out/$policy.router.log" 2>&1 &
+        --tokenizer "$TOKENIZER" --cache-blocks "$CACHE_BLOCKS" --log "$out/$policy.route.jsonl" > "$out/$policy.router.log" 2>&1 &
       router=$!
       until curl -s -m 1 "localhost:$PORT/router/stats" >/dev/null; do
         kill -0 "$router" 2>/dev/null || { echo "router failed; see $out/$policy.router.log" >&2; exit 1; }

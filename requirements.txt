@@ -1,0 +1,8 @@
+# Direct dependencies, same versions as the laptop runs. Install with ./setup.sh
+# (it picks the matching CUDA 12.9 build of torch).
+vllm @ https://github.com/vllm-project/vllm/releases/download/v0.32.0/vllm-0.32.0+cu129-cp38-abi3-manylinux_2_28_x86_64.whl
+transformers==5.19.0
+aiohttp==3.14.5
+psutil==7.2.2
+nvidia-ml-py==13.615.71
+matplotlib==3.11.2
