@@ -3,8 +3,10 @@
 # Start the workers first, in another terminal:  ./workers.sh
 #   ./router_sweep.sh
 #   POLICIES="round_robin kv" RATES="2 4" ./router_sweep.sh
-# Then:  python router_summary.py
-# Results per trace: results/router-sweep/<trace>/<policy>.*
+#   FAMILIES=docs ZIPF=1.5 ./router_sweep.sh     # hot documents
+# Then:  python router_summary.py --dir results/router-sweep-v2
+# Results per trace: results/router-sweep-v2/<trace>/<policy>.*
+# (results/router-sweep holds older runs, where prefix had no minimum match.)
 #   .jsonl        per-request results (lab2.py replay)
 #   .stats.json   router counters (routed per worker, estimated hit rate)
 #   .vllm.json    vLLM prefix-cache counters per worker, before/after the run
@@ -14,16 +16,17 @@ set -eo pipefail
 cd "$(dirname "$0")"
 source .venv/bin/activate
 
-POLICIES="${POLICIES:-round_robin random least_loaded prefix kv}"
+POLICIES="${POLICIES:-round_robin random least_loaded prefix threshold kv}"
 FAMILIES="${FAMILIES:-multiturn docs}"
 RATES="${RATES:-2 4 8}"
 N="${N:-120}"
 DOC_GROUPS="${DOC_GROUPS:-8}"         # docs: number of documents
+ZIPF="${ZIPF:-0}"                     # docs: popularity skew, 0 = uniform
 WORKERS="${WORKERS:-http://localhost:8001 http://localhost:8002}"
 MODEL="${MODEL:-Qwen/Qwen2.5-0.5B-Instruct}"
 TOKENIZER="${TOKENIZER:-$MODEL}"
 PORT="${PORT:-8000}"
-OUT="${OUT:-results/router-sweep}"
+OUT="${OUT:-results/router-sweep-v2}"
 TRACE_DIR="${TRACE_DIR:-traces}"
 
 for w in $WORKERS; do
@@ -53,7 +56,9 @@ for fam in $FAMILIES; do
   for rate in $RATES; do
     # Generate the trace once; same trace for every policy.
     if [[ $fam == docs ]]; then
-      name="docs-g${DOC_GROUPS}-n${N}-rate-${rate}"; extra=(--groups "$DOC_GROUPS")
+      skew=""; [[ $ZIPF == 0 ]] || skew="-z${ZIPF}"   # uniform traces keep their old names
+      name="docs-g${DOC_GROUPS}${skew}-n${N}-rate-${rate}"
+      extra=(--groups "$DOC_GROUPS" --zipf "$ZIPF")
     else
       name="${fam}-n${N}-rate-${rate}"; extra=()
     fi
