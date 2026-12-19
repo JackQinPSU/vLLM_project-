@@ -156,10 +156,13 @@ With several copies of a model, the router decides which copy (worker) gets each
 | `round_robin` | next in turn |
 | `random` | uniform random |
 | `least_loaded` | fewest in-flight requests |
-| `prefix` | most cached prefix blocks, ties → fewest in-flight requests (ignores load) |
+| `prefix` | most cached prefix blocks, ties → fewest in-flight requests (ignores load). A best match under half the prompt (`--min-match-ratio`) counts as a miss → `least_loaded` |
+| `threshold` | same as `prefix` while load is even; `least_loaded` once the in-flight gap exceeds `--balance-abs` (5) and the max/min ratio exceeds `--balance-rel` (1.5) |
 | `kv` | lowest Dynamo cost: `prefill_load_scale × prefill + decode`, where prefill = active prefill blocks + this request's uncached blocks, and decode = active blocks + this request's blocks not already active |
 
 The router tracks cache state itself: it assumes a worker holds every prompt block it was sent (16-token blocks, as in vLLM). It doesn't see vLLM's own evictions. All runs used `--prefill-load-scale 1` and `--temperature 0`.
+
+The results below predate `threshold` and the minimum match in `prefix` (`--min-match-ratio 0` restores the old behavior). New sweeps write to `results/router-sweep-v2/`.
 
 ### Setup
 
@@ -267,7 +270,8 @@ Router comparison (two terminals):
 ./workers.sh            # terminal 1: 2 vLLM workers on ports 8001, 8002
 ./router_sweep.sh       # terminal 2: every policy × trace; prints the summary at the end
 POLICIES="round_robin kv" RATES="2 4" ./router_sweep.sh   # a subset
-python router_summary.py --dir results/router-sweep       # re-print the tables
+FAMILIES=docs ZIPF=1.5 ./router_sweep.sh                  # skewed document popularity
+python router_summary.py --dir results/router-sweep-v2    # re-print the tables
 ```
 
 ## Files
@@ -286,5 +290,5 @@ python router_summary.py --dir results/router-sweep       # re-print the tables
 | `router_summary.py` | one summary table per trace |
 | `traces/` | request traces |
 | `results/sweep-mon/` | raw per-request results and monitor CSVs |
-| `results/router-sweep/` | router runs: per-request results, routing decisions, router and vLLM counters |
+| `results/router-sweep/`, `results/router-sweep-v2/` | router runs (old and new `prefix`): per-request results, routing decisions, router and vLLM counters |
 | `plots/` | generated figures |
