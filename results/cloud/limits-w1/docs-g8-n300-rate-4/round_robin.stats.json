@@ -1,0 +1,1 @@
+{"policy": "round_robin", "requests": 301, "prompt_blocks": 39272, "hit_blocks": 37344, "estimated_hit_rate": 0.9509064982684865, "workers": [{"url": "http://localhost:8001", "routed": 301, "active_requests": 0, "active_prefill_blocks": 0, "active_blocks": 0, "cached_blocks": 1928}]}

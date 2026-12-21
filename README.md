@@ -5,7 +5,7 @@ This repo has two parts:
 1. **Scheduler sweep (done).** How vLLM's scheduler settings change latency and throughput when short chat requests and long-prompt requests arrive together. It serves one model, replays the same request traces at increasing arrival rates, and compares six scheduler configs.
 2. **KV-aware routing (in progress).** A Python router (`router.py`) in front of several vLLM workers that reimplements NVIDIA Dynamo's KV-aware routing cost and compares it with simpler policies. See [KV-aware routing](#kv-aware-routing-in-progress).
 
-Everything so far runs on one laptop GPU, so the absolute numbers are small. The point is the shape of the curves and how they change between configs.
+The scheduler sweep and the first routing runs use one laptop GPU, so their absolute numbers are small; the point is the shape of the curves. The main routing results come from [two rented GPUs](#kv-aware-routing-on-separate-gpus).
 
 ## Setup
 
@@ -222,11 +222,76 @@ TTFT p95 (seconds), vLLM-measured prefix-cache hit rate, and requests routed to 
 
 ### Next steps
 
+Steps 1-4 are done: see [KV-aware routing on separate GPUs](#kv-aware-routing-on-separate-gpus).
+
 1. **Separate GPUs.** Rent a machine with 2 or more GPUs and pin each worker to its own (`CUDA_VISIBLE_DEVICES`) with most of that GPU's memory. Then measure an `N=1` baseline next to `N=2`.
 2. **Find capacity, then test near it.** Sweep rate with `round_robin` until goodput falls below the arrival rate. Compare policies at about 50%, 80% and 100% of that capacity, with ~60 s of traffic per run (`N ≈ rate × 60`).
 3. **Make cache space scarce.** Raise `DOC_GROUPS` until all documents together are 2–4× one worker's KV cache, so routing decides which worker holds what.
 4. **Make prefill expensive.** Use a bigger model (~7B) or longer documents. Then a cache hit saves enough time to show up in TTFT.
-5. **Router work.** Add a load term to `prefix`, sweep `--prefill-load-scale`, write a v2 router that reads vLLM's KV events instead of guessing, and compare against Dynamo itself.
+5. **Router work.** Add a load term to `prefix`, sweep `--prefill-load-scale`, write a v2 router that reads vLLM's KV events instead of guessing ([design](docs/kv-events-router.md)), and compare against Dynamo itself.
+
+## KV-aware routing on separate GPUs
+
+The laptop runs could not say whether KV routing improves latency, because both workers shared one GPU. These runs give each worker its own GPU and load it up to and past its limit.
+
+### Setup
+
+| | |
+|---|---|
+| GPUs | 2 × RTX 3090, one worker each |
+| Workers | 2 × vLLM 0.32.0, Qwen/Qwen2.5-7B-Instruct FP16, `--gpu-memory-utilization 0.9 --max-num-seqs 64` |
+| KV cache per worker | 120,304 tokens |
+| Targets | TTFT ≤ 1 s and E2E ≤ 6 s |
+
+A workload's **limit** is the highest tested rate where at least 90% of requests meet both targets under `round_robin`. Policies are then compared at and above it, on the same traces.
+
+| workload | why | limit (req/s) |
+|---|---|---|
+| 8 documents, 1 worker | baseline | 7 |
+| 8 documents, 2 workers | does a second GPU add capacity? | 14 |
+| 8 documents, one hot (~66% of requests) | does following the cache overload a worker? | 14 |
+| 90 documents | does not fit in one worker's cache | 2 |
+| multi-turn chat | history grows every turn | 8 (nominal) |
+
+### Results
+
+At each workload's limit: TTFT p95 (s) · requests meeting both targets · vLLM hit rate. Mean of 3 trace seeds (2 for `random` and `least_loaded`).
+
+| policy | 90 documents | hot document | multi-turn |
+|---|---|---|---|
+| `round_robin` | 0.74 · 99% · 55% | 0.29 · 98% · 96% | 0.57 · 76% · 54% |
+| `random` | 0.93 · 95% · 55% | 0.38 · 98% · 96% | 0.70 · 70% · 54% |
+| `least_loaded` | 0.87 · 97% · 55% | 0.26 · 99% · 96% | 0.66 · 76% · 54% |
+| `prefix` | 0.61 · 99% · 88% | 1.94 · 68% · 97% | 0.37 · 100% · 73% |
+| `threshold` | 0.62 · 99% · 87% | 0.24 · 99% · 97% | 0.42 · 100% · 71% |
+| `kv` | 0.70 · 99% · 68% | 0.33 · 97% · 96% | 0.51 · 94% · 61% |
+
+`kv` with different prefill weights (`--prefill-load-scale`), at the limit, one seed:
+
+| weight | 90 documents: TTFT p95 (s) · hit | hot document: TTFT p95 (s) · hit |
+|---|---|---|
+| 0.5 | 0.71 · 65% | 0.29 · 96% |
+| 1 (default) | 0.71 · 68% | 0.30 · 96% |
+| 2 | 0.66 · 78% | 0.26 · 96% |
+| 4 | 0.61 · 86% | 0.24 · 96% |
+| *`threshold`, same trace* | 0.62 · 87% | 0.21 · 96% |
+
+Results per seed and above the limit are in [`results/cloud/REPORT.md`](results/cloud/REPORT.md).
+
+### What I found
+
+1. **Following the cache pays off when a prompt's prefix is not already cached on every worker.** That happens when there are too many documents to fit, or when only one worker has seen a conversation. On 90 documents, `prefix` and `threshold` raise the hit rate from about 55% to 87%. On multi-turn chat, all requests meet the targets, against 65-89% under `round_robin`.
+2. **`threshold` was the most reliable policy.** It ties with `prefix` on those two workloads, and has the lowest p95 TTFT on the hot document, where `prefix` sends about two thirds of requests to one worker.
+3. **Dynamo's `kv` cost at weight 1 lands in between.** It beats `round_robin` on 90 documents and multi-turn, and ties with it on the hot document.
+4. **A higher prefill weight helps here.** At 4, `kv` nearly matches `threshold` on 90 documents. That was the highest value tested, on one seed.
+5. **A second GPU doubled capacity**, from 7 to 14 req/s on 8 documents.
+
+### Caveats
+
+- Two workers and one model. More workers may change the ranking.
+- Limits come from doubling the rate, then bisecting twice, so they are approximate.
+- For multi-turn the rate is nominal, and its limit is set too high: in longer runs `round_robin` met the targets for only 65-89% of requests.
+- With 90 documents the router's cache guess is 3-4 points too high for `kv`, because it cannot see vLLM's evictions.
 
 ## Running it
 
@@ -275,6 +340,7 @@ Router comparison (two terminals):
 ./router_sweep.sh       # terminal 2: every policy × trace; prints the summary at the end
 POLICIES="round_robin kv" RATES="2 4" ./router_sweep.sh   # a subset
 FAMILIES=docs ZIPF=1.5 ./router_sweep.sh                  # skewed document popularity
+ROUTER_ARGS="--prefill-load-scale 2" POLICIES=kv OUT=results/scale-2 ./router_sweep.sh   # extra router.py flags
 python router_summary.py --dir results/router-sweep-v2    # re-print the tables
 ```
 
@@ -296,4 +362,7 @@ python router_summary.py --dir results/router-sweep-v2    # re-print the tables
 | `traces/` | request traces |
 | `results/sweep-mon/` | raw per-request results and monitor CSVs |
 | `results/router-sweep/`, `results/router-sweep-v2/` | router runs (old and new `prefix`): per-request results, routing decisions, router and vLLM counters |
+| `results/cloud/` | router runs on two rented GPUs, with `REPORT.md` |
+| `cloud/` | scripts that ran them |
+| `docs/kv-events-router.md` | design for a router that reads vLLM's cache events |
 | `plots/` | generated figures |

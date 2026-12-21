@@ -4,6 +4,8 @@
 #   ./router_sweep.sh
 #   POLICIES="round_robin kv" RATES="2 4" ./router_sweep.sh
 #   FAMILIES=docs ZIPF=1.5 ./router_sweep.sh     # hot documents
+#   ROUTER_ARGS="--prefill-load-scale 2" POLICIES=kv OUT=results/scale-2 ./router_sweep.sh
+#     (use a new OUT for each ROUTER_ARGS; finished runs are skipped by name)
 # Then:  python router_summary.py --dir results/router-sweep-v2
 # Results per trace: results/router-sweep-v2/<trace>/<policy>.*
 # (results/router-sweep holds older runs, where prefix had no minimum match.)
@@ -27,6 +29,7 @@ MODEL="${MODEL:-Qwen/Qwen2.5-0.5B-Instruct}"
 TOKENIZER="${TOKENIZER:-$MODEL}"
 CACHE_BLOCKS="${CACHE_BLOCKS:-auto}"  # router's per-worker cache size; auto = ask vLLM, 0 = unlimited
 PORT="${PORT:-8000}"
+ROUTER_ARGS="${ROUTER_ARGS:-}"        # extra router.py flags, split on spaces
 OUT="${OUT:-results/router-sweep-v2}"
 TRACE_DIR="${TRACE_DIR:-traces}"
 
@@ -90,7 +93,7 @@ for fam in $FAMILIES; do
 
       # Fresh router per run, so its cache guesses and counters start empty.
       rm -f "$out/$policy.route.jsonl"
-      python router.py --workers $WORKERS --policy "$policy" --port "$PORT" \
+      python router.py --workers $WORKERS --policy "$policy" $ROUTER_ARGS --port "$PORT" \
         --tokenizer "$TOKENIZER" --cache-blocks "$CACHE_BLOCKS" --log "$out/$policy.route.jsonl" > "$out/$policy.router.log" 2>&1 &
       router=$!
       until curl -s -m 1 "localhost:$PORT/router/stats" >/dev/null; do
